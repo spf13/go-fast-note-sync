@@ -2,8 +2,12 @@ package sync
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/erichll/go-fast-note-sync/internal/config"
+	h "github.com/erichll/go-fast-note-sync/internal/hash"
 	"github.com/erichll/go-fast-note-sync/internal/local"
 	"github.com/erichll/go-fast-note-sync/internal/state"
 )
@@ -132,6 +136,46 @@ func TestNoteModifyPayloadBaseHash(t *testing.T) {
 			t.Errorf("SettingModify should not have baseHashMissing, got %v", payload["baseHashMissing"])
 		}
 	})
+}
+
+func TestNoteSyncNeedPush_NewScannedNoteHasMissingBaseHash(t *testing.T) {
+	dir := t.TempDir()
+	content := []byte("new content")
+	if err := os.WriteFile(filepath.Join(dir, "new.md"), content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svc := newTestService(&config.Config{Vault: "V", VaultPath: dir}, nil, "")
+	conn := &fakeWSConn{}
+	svc.conn = conn
+	svc.scannedNoteHashes["new.md"] = state.FileHashEntry{
+		Hash:  h.Content(content),
+		MTime: 100,
+		Size:  int64(len(content)),
+	}
+	svc.setPendingNoteModify("new.md", h.Content(content))
+
+	end, _ := json.Marshal(SyncEndData{LastTime: 1, NeedUploadCount: 1})
+	handleNoteSyncEnd(end, svc)
+	needPush, _ := json.Marshal(receivePathMessage{Path: "new.md", LastTime: 1})
+	handleNoteSyncNeedPush(needPush, svc)
+
+	if len(conn.written) != 1 {
+		t.Fatalf("written = %#v, want one NoteModify", conn.written)
+	}
+	_, payloadJSON, ok := parseWSMessage(t, conn.written[0])
+	if !ok {
+		t.Fatalf("invalid websocket message %q", conn.written[0])
+	}
+	var payload map[string]interface{}
+	if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if missing, ok := payload["baseHashMissing"].(bool); !ok || !missing {
+		t.Fatalf("baseHashMissing = %v, want true", payload["baseHashMissing"])
+	}
+	if baseHash, ok := payload["baseHash"]; ok && baseHash != nil && baseHash != "" {
+		t.Fatalf("baseHash = %v, want absent", baseHash)
+	}
 }
 
 func parseWSMessage(t *testing.T, raw string) (action, payloadJSON string, ok bool) {
