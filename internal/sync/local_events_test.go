@@ -120,6 +120,20 @@ func TestHandleLocalDeleteRoutesAllCategories(t *testing.T) {
 	}
 }
 
+func TestHandleLocalDeleteSkipsReplacedFileStillPresent(t *testing.T) {
+	svc, conn, vault := newLocalEventService(t)
+	writeVaultFile(t, vault, "note.md", "replacement")
+
+	got := svc.HandleLocalDelete(local.PathEvent{Path: "note.md"})
+
+	if got.Attempted || got.Err != nil {
+		t.Fatalf("result = %+v, want clean skip", got)
+	}
+	if len(conn.written) != 0 {
+		t.Fatalf("unexpected writes: %#v", conn.written)
+	}
+}
+
 func TestHandleLocalRenameSameAndCrossCategory(t *testing.T) {
 	t.Run("same category note", func(t *testing.T) {
 		svc, conn, vault := newLocalEventService(t)

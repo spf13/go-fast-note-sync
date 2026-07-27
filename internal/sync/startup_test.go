@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -501,6 +503,33 @@ func TestScanVault_IncrementalSkipsUnchanged(t *testing.T) {
 	}
 }
 
+func TestScanVault_PendingCachedNoteRetainsScannedHash(t *testing.T) {
+	dir := t.TempDir()
+	absPath := filepath.Join(dir, "note.md")
+	if err := os.WriteFile(absPath, []byte("content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := state.FileHashEntry{Hash: "pending-hash", MTime: info.ModTime().UnixMilli(), Size: info.Size()}
+	st := state.New()
+	st.FileHashMap["note.md"] = entry
+	st.PendingNoteModifies["note.md"] = entry.Hash
+	st.NoteSyncTime = entry.MTime + 1
+
+	svc := newTestService(&config.Config{VaultPath: dir}, st, "")
+	svc.pendingNoteModifies["note.md"] = entry.Hash
+	result, err := svc.scanVault(true)
+	if err != nil {
+		t.Fatalf("scanVault: %v", err)
+	}
+	if got := result.scannedNoteHashes["note.md"]; got != entry {
+		t.Fatalf("scanned note = %+v, want %+v", got, entry)
+	}
+}
+
 func TestScanVault_DelNotes(t *testing.T) {
 	dir := t.TempDir()
 	// File exists in hashMap but not on disk
@@ -874,6 +903,55 @@ func TestScanConfigs_ExcludesFastNoteSyncPluginData(t *testing.T) {
 	}
 }
 
+func TestScanConfigs_ExcludesMachineLocalState(t *testing.T) {
+	dir := t.TempDir()
+	configDir := filepath.Join(dir, ".obsidian")
+	pluginDir := filepath.Join(configDir, "plugins", "example")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		filepath.Join(configDir, "app.json"):                                        "{}",
+		filepath.Join(configDir, "workspace.json"):                                  "{}",
+		filepath.Join(configDir, "workspace-mobile.json"):                           "{}",
+		filepath.Join(configDir, "workspaces.json"):                                 "{}",
+		filepath.Join(configDir, "community-plugins.json"):                          "[]",
+		filepath.Join(configDir, "._app.json"):                                      "metadata",
+		filepath.Join(configDir, "app.sync-conflict-20260409-155638-36A6O4Z.json"):  "{}",
+		filepath.Join(pluginDir, "data.json"):                                       "{}",
+		filepath.Join(pluginDir, "._data.json"):                                     "metadata",
+		filepath.Join(pluginDir, "data.sync-conflict-20260409-155638-36A6O4Z.json"): "{}",
+	}
+	for _, name := range []string{"configHashMap.json", "fileHashMap.json", "folderSnapshot.json", "syncHashMap.json"} {
+		files[filepath.Join(configDir, "plugins", "fast-note-sync", name)] = "{}"
+	}
+	for path, content := range files {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	svc := newTestService(&config.Config{VaultPath: dir, ConfigSyncEnabled: true}, nil, "")
+	result, err := svc.scanVault(false)
+	if err != nil {
+		t.Fatalf("scanVault: %v", err)
+	}
+	got := make(map[string]bool)
+	for _, entry := range result.configs {
+		got[entry.Path] = true
+	}
+	want := map[string]bool{
+		".obsidian/app.json":                  true,
+		".obsidian/plugins/example/data.json": true,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("scanned configs = %#v, want %#v", got, want)
+	}
+}
+
 func TestScanConfigs_ThemesDir(t *testing.T) {
 	dir := t.TempDir()
 	themeDir := filepath.Join(dir, ".obsidian", "themes", "my-theme")
@@ -969,6 +1047,7 @@ func TestScanConfigs_IncrementalSkipUnchanged(t *testing.T) {
 	st := state.New()
 	st.ConfigHashMap[".obsidian/app.json"] = state.FileHashEntry{Hash: "h", MTime: mtime, Size: 2}
 	st.ConfigSyncTime = mtime + 1
+	st.ConfigHashVersion = configHashVersion
 
 	cfg := &config.Config{VaultPath: dir, ConfigSyncEnabled: true}
 	svc := newTestService(cfg, st, "")
@@ -981,6 +1060,49 @@ func TestScanConfigs_IncrementalSkipUnchanged(t *testing.T) {
 			t.Error("unchanged config file should be skipped in incremental mode")
 		}
 	}
+	if len(result.missingConfigs) != 0 {
+		t.Fatalf("unchanged local config reported missing: %#v", result.missingConfigs)
+	}
+}
+
+func TestScanConfigs_LegacyHashVersionForcesByteHashRecompute(t *testing.T) {
+	dir := t.TempDir()
+	configDir := filepath.Join(dir, ".obsidian")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := []byte(`{"label":"café"}`)
+	configPath := filepath.Join(configDir, "app.json")
+	if err := os.WriteFile(configPath, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st := state.New()
+	st.ConfigHashMap[".obsidian/app.json"] = state.FileHashEntry{
+		Hash:  h.Text(string(content)),
+		MTime: info.ModTime().UnixMilli(),
+		Size:  info.Size(),
+	}
+	st.ConfigSyncTime = info.ModTime().UnixMilli() + 1
+
+	svc := newTestService(&config.Config{VaultPath: dir, ConfigSyncEnabled: true}, st, "")
+	result, err := svc.scanVault(true)
+	if err != nil {
+		t.Fatalf("scanVault: %v", err)
+	}
+	for _, entry := range result.configs {
+		if entry.Path == ".obsidian/app.json" {
+			if got, want := entry.ContentHash, h.Content(content); got != want {
+				t.Fatalf("ContentHash = %q, want migrated byte hash %q", got, want)
+			}
+			return
+		}
+	}
+	t.Fatal("legacy config was skipped instead of recomputed")
 }
 
 func TestScanConfigs_BaseHashAttached(t *testing.T) {
@@ -1009,6 +1131,67 @@ func TestScanConfigs_BaseHashAttached(t *testing.T) {
 	if snap.BaseHash == nil || *snap.BaseHash != "oldhash" {
 		t.Errorf("BaseHash = %v, want oldhash", snap.BaseHash)
 	}
+}
+
+func TestScanConfigs_UsesPluginByteHashForNonASCIIContent(t *testing.T) {
+	dir := t.TempDir()
+	configDir := filepath.Join(dir, ".obsidian")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := []byte(`{"label":"café"}`)
+	if err := os.WriteFile(filepath.Join(configDir, "app.json"), content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestService(&config.Config{VaultPath: dir, ConfigSyncEnabled: true}, nil, "")
+	result, err := svc.scanVault(false)
+	if err != nil {
+		t.Fatalf("scanVault: %v", err)
+	}
+	for _, entry := range result.configs {
+		if entry.Path == ".obsidian/app.json" {
+			if got, want := entry.ContentHash, h.Content(content); got != want {
+				t.Fatalf("ContentHash = %q, want plugin byte hash %q", got, want)
+			}
+			return
+		}
+	}
+	t.Fatal("app.json missing from configs")
+}
+
+func TestScanConfigs_UsesCreationTime(t *testing.T) {
+	dir := t.TempDir()
+	configDir := filepath.Join(dir, ".obsidian")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(configDir, "app.json")
+	if err := os.WriteFile(configPath, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mtime := time.Unix(946684800, 0)
+	if err := os.Chtimes(configPath, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestService(&config.Config{VaultPath: dir, ConfigSyncEnabled: true}, nil, "")
+	result, err := svc.scanVault(false)
+	if err != nil {
+		t.Fatalf("scanVault: %v", err)
+	}
+	for _, entry := range result.configs {
+		if entry.Path == ".obsidian/app.json" {
+			if runtime.GOOS != "darwin" && runtime.GOOS != "windows" && entry.CTime != entry.MTime {
+				t.Fatalf("CTime = %d, MTime = %d, want mtime fallback", entry.CTime, entry.MTime)
+			}
+			if (runtime.GOOS == "darwin" || runtime.GOOS == "windows") && entry.CTime == entry.MTime {
+				t.Fatalf("CTime = MTime = %d, want filesystem creation time", entry.CTime)
+			}
+			return
+		}
+	}
+	t.Fatal("app.json missing from config scan")
 }
 
 // ---- computeFolderDelMissing branches ----

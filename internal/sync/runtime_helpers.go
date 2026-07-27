@@ -188,6 +188,9 @@ func (s *SyncService) isConfigSyncPathAllowed(rel string) bool {
 	if err != nil {
 		return false
 	}
+	if isUnsafeConfigPath(rel) {
+		return false
+	}
 	if isSensitivePluginConfigPath(rel) {
 		return false
 	}
@@ -220,12 +223,26 @@ func (s *SyncService) isConfigSyncPathAllowed(rel string) bool {
 	return false
 }
 
+func isUnsafeConfigPath(rel string) bool {
+	base := path.Base(rel)
+	return strings.HasPrefix(base, "._") || strings.Contains(base, ".sync-conflict-")
+}
+
 func isSensitivePluginConfigPath(rel string) bool {
 	rel, err := normalizeSyncPath(rel)
 	if err != nil {
 		return false
 	}
-	return rel == obsidianConfigDir+"/plugins/fast-note-sync/data.json"
+	prefix := obsidianConfigDir + "/plugins/fast-note-sync/"
+	if !strings.HasPrefix(rel, prefix) {
+		return false
+	}
+	switch strings.TrimPrefix(rel, prefix) {
+	case "data.json", "configHashMap.json", "fileHashMap.json", "folderSnapshot.json", "syncHashMap.json":
+		return true
+	default:
+		return false
+	}
 }
 
 func isLocalStorageSettingPath(raw string) bool {
@@ -300,6 +317,22 @@ func fileEntry(absPath, contentHash string) (state.FileHashEntry, error) {
 		return state.FileHashEntry{}, err
 	}
 	return state.FileHashEntry{Hash: contentHash, MTime: info.ModTime().UnixMilli(), Size: info.Size()}, nil
+}
+
+func configEntry(absPath, contentHash string, ctime int64) (state.FileHashEntry, error) {
+	entry, err := fileEntry(absPath, contentHash)
+	if err != nil {
+		return state.FileHashEntry{}, err
+	}
+	if ctime <= 0 {
+		info, statErr := os.Stat(absPath)
+		if statErr != nil {
+			return state.FileHashEntry{}, statErr
+		}
+		ctime = creationTime(info)
+	}
+	entry.CTime = ctime
+	return entry, nil
 }
 
 func (s *SyncService) updateSyncTime(module string, lastTime int64) {
@@ -561,6 +594,14 @@ func (s *SyncService) sendFileContentModify(action string, rp resolvedPath, pend
 	if err != nil {
 		return err
 	}
+	ctime := creationTime(info)
+	if action == "SettingModify" {
+		s.mu.Lock()
+		if entry, ok := s.st.ConfigHashMap[rp.Rel]; ok && entry.CTime > 0 {
+			ctime = entry.CTime
+		}
+		s.mu.Unlock()
+	}
 	payload := map[string]interface{}{
 		"vault":       s.cfg.Vault,
 		"path":        rp.Rel,
@@ -568,7 +609,7 @@ func (s *SyncService) sendFileContentModify(action string, rp resolvedPath, pend
 		"content":     string(content),
 		"contentHash": hash,
 		"mtime":       info.ModTime().UnixMilli(),
-		"ctime":       info.ModTime().UnixMilli(),
+		"ctime":       ctime,
 	}
 	if action == "NoteModify" {
 		s.mu.Lock()

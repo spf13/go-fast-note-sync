@@ -16,6 +16,7 @@ const CurrentHashVersion = 2
 type FileHashEntry struct {
 	Hash  string `json:"hash"`
 	MTime int64  `json:"mtime"`
+	CTime int64  `json:"ctime,omitempty"`
 	Size  int64  `json:"size"`
 }
 
@@ -38,12 +39,13 @@ type State struct {
 	PendingUploadHashes   map[string]string `json:"pending_upload_hashes"`
 	PendingConfigModifies map[string]string `json:"pending_config_modifies"`
 
-	NoteSyncTime   int64 `json:"note_sync_time"`
-	FileSyncTime   int64 `json:"file_sync_time"`
-	ConfigSyncTime int64 `json:"config_sync_time"`
-	FolderSyncTime int64 `json:"folder_sync_time"`
-	WsCount        int   `json:"ws_count"`
-	IsInitSync     bool  `json:"is_init_sync"`
+	NoteSyncTime      int64 `json:"note_sync_time"`
+	FileSyncTime      int64 `json:"file_sync_time"`
+	ConfigSyncTime    int64 `json:"config_sync_time"`
+	ConfigHashVersion int   `json:"config_hash_version,omitempty"`
+	FolderSyncTime    int64 `json:"folder_sync_time"`
+	WsCount           int   `json:"ws_count"`
+	IsInitSync        bool  `json:"is_init_sync"`
 
 	UploadCheckpoints map[string]UploadCheckpoint `json:"upload_checkpoints"`
 }

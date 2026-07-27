@@ -105,6 +105,7 @@ func TestNoteModifyPayloadBaseHash(t *testing.T) {
 		svc.st.ConfigHashMap[relPath] = state.FileHashEntry{
 			Hash:  "config-base-hash",
 			MTime: 123456789,
+			CTime: 987654321,
 			Size:  15,
 		}
 
@@ -135,6 +136,39 @@ func TestNoteModifyPayloadBaseHash(t *testing.T) {
 		}
 		if got, want := payload["contentHash"], h.FileContent([]byte(content)); got != want {
 			t.Errorf("SettingModify contentHash = %v, want binary hash %q", got, want)
+		}
+		if got := int64(payload["ctime"].(float64)); got != 987654321 {
+			t.Errorf("ctime = %d, want cached server ctime 987654321", got)
+		}
+	})
+
+	t.Run("SettingModify uses plugin byte hash for non-ASCII content", func(t *testing.T) {
+		svc, conn, _ := newLocalEventService(t)
+		svc.cfg.SyncEnabled = true
+		svc.cfg.ConfigSyncEnabled = true
+		svc.st.IsInitSync = false
+		svc.isSyncing = false
+		relPath := ".obsidian/app.json"
+		content := []byte(`{"label":"café"}`)
+		writeVaultFile(t, svc.cfg.VaultPath, relPath, string(content))
+
+		got := svc.HandleLocalModify(local.PathEvent{Path: relPath})
+		if !got.Attempted || got.Err != nil {
+			t.Fatalf("HandleLocalModify result = %+v, want attempted success", got)
+		}
+		action, payloadJSON, ok := parseWSMessage(t, conn.written[0])
+		if !ok || action != "SettingModify" {
+			t.Fatalf("action = %s, want SettingModify", action)
+		}
+		var payload struct {
+			ContentHash string `json:"contentHash"`
+		}
+		if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil {
+			t.Fatal(err)
+		}
+		want := h.FileContent(content)
+		if payload.ContentHash != want || svc.pendingConfigModifies[relPath] != want {
+			t.Fatalf("content/pending hashes = %q/%q, want plugin byte hash %q", payload.ContentHash, svc.pendingConfigModifies[relPath], want)
 		}
 	})
 }
