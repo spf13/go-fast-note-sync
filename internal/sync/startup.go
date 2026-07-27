@@ -484,10 +484,13 @@ func (s *SyncService) onSyncFailed(err error) {
 // --- Vault scanning ---
 
 const obsidianConfigDir = ".obsidian"
+const configHashVersion = 5
 
 var configHardExcludes = map[string]bool{
-	"workspace.json":        true,
-	"workspace-mobile.json": true,
+	"workspace.json":         true,
+	"workspace-mobile.json":  true,
+	"workspaces.json":        true,
+	"community-plugins.json": true,
 }
 
 // scanVault walks the vault directory and builds a scan result.
@@ -510,11 +513,13 @@ func (s *SyncService) scanVault(isLoadLastTime bool) (*scanResult, error) {
 	lastFileTime := s.st.FileSyncTime
 	lastFolderTime := s.st.FolderSyncTime
 	lastConfigTime := s.st.ConfigSyncTime
+	configHashesCurrent := s.st.ConfigHashVersion == configHashVersion
 	s.mu.Unlock()
 
 	localNotePaths := make(map[string]struct{})
 	localFilePaths := make(map[string]struct{})
 	localFolderPaths := make(map[string]struct{})
+	localConfigPaths := make(map[string]struct{})
 
 	err := filepath.WalkDir(vaultPath, func(absPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -583,7 +588,7 @@ func (s *SyncService) scanVault(isLoadLastTime bool) (*scanResult, error) {
 				log.Printf("[scan] hash note %q: %v", relPath, hashErr)
 				return nil
 			}
-			if !fromCache {
+			if _, pending := pendingNoteModifies[relPath]; !fromCache || pending {
 				result.scannedNoteHashes[relPath] = state.FileHashEntry{Hash: contentHash, MTime: mtime, Size: size}
 			}
 			snap := SnapFile{
@@ -643,10 +648,10 @@ func (s *SyncService) scanVault(isLoadLastTime bool) (*scanResult, error) {
 	s.computeFolderDelMissing(folderSnapshot, localFolderPaths, isLoadLastTime, result)
 
 	if s.cfg.ConfigSyncEnabled {
-		if scanErr := s.scanConfigs(vaultPath, configHashMap, pendingConfigModifies, lastConfigTime, isLoadLastTime, result); scanErr != nil {
+		if scanErr := s.scanConfigs(vaultPath, configHashMap, pendingConfigModifies, localConfigPaths, lastConfigTime, isLoadLastTime, configHashesCurrent, result); scanErr != nil {
 			log.Printf("[scan] config scan: %v", scanErr)
 		}
-		s.computeConfigDelMissing(configHashMap, result, isLoadLastTime)
+		s.computeConfigDelMissing(configHashMap, localConfigPaths, result, isLoadLastTime)
 	}
 
 	return result, nil
@@ -698,11 +703,7 @@ func (s *SyncService) computeFolderDelMissing(folderSnapshot map[string]int64, l
 	}
 }
 
-func (s *SyncService) computeConfigDelMissing(configHashMap map[string]state.FileHashEntry, result *scanResult, isLoadLastTime bool) {
-	localConfigs := make(map[string]struct{}, len(result.configs))
-	for _, c := range result.configs {
-		localConfigs[c.Path] = struct{}{}
-	}
+func (s *SyncService) computeConfigDelMissing(configHashMap map[string]state.FileHashEntry, localConfigs map[string]struct{}, result *scanResult, isLoadLastTime bool) {
 	for path := range configHashMap {
 		if !s.isConfigSyncPathAllowed(path) {
 			continue
@@ -720,7 +721,7 @@ func (s *SyncService) computeConfigDelMissing(configHashMap map[string]state.Fil
 }
 
 // scanConfigs scans .obsidian/ and ConfigSyncOtherDirs for config files.
-func (s *SyncService) scanConfigs(vaultPath string, configHashMap map[string]state.FileHashEntry, pendingConfigModifies map[string]string, lastConfigTime int64, isLoadLastTime bool, result *scanResult) error {
+func (s *SyncService) scanConfigs(vaultPath string, configHashMap map[string]state.FileHashEntry, pendingConfigModifies map[string]string, localConfigs map[string]struct{}, lastConfigTime int64, isLoadLastTime, configHashesCurrent bool, result *scanResult) error {
 	configDir := filepath.Join(vaultPath, obsidianConfigDir)
 	if _, err := os.Stat(configDir); os.IsNotExist(err) {
 		return nil
@@ -730,14 +731,19 @@ func (s *SyncService) scanConfigs(vaultPath string, configHashMap map[string]sta
 		if !s.isConfigSyncPathAllowed(relPath) {
 			return
 		}
+		localConfigs[relPath] = struct{}{}
 		info, err := os.Stat(absPath)
 		if err != nil {
 			return
 		}
 		mtime := info.ModTime().UnixMilli()
+		ctime := creationTime(info)
 		size := info.Size()
+		if existing, ok := configHashMap[relPath]; configHashesCurrent && ok && existing.CTime > 0 {
+			ctime = existing.CTime
+		}
 
-		if isLoadLastTime {
+		if isLoadLastTime && configHashesCurrent {
 			if _, ok := configHashMap[relPath]; ok && mtime < lastConfigTime {
 				if _, pending := pendingConfigModifies[relPath]; !pending {
 					return
@@ -745,13 +751,17 @@ func (s *SyncService) scanConfigs(vaultPath string, configHashMap map[string]sta
 			}
 		}
 
-		contentHash, fromCache, hashErr := h.TextFileCached(absPath, fileHashMapToCache(configHashMap[relPath]))
+		var cache *h.CacheEntry
+		if configHashesCurrent {
+			cache = fileHashMapToCache(configHashMap[relPath])
+		}
+		contentHash, fromCache, hashErr := h.FileCached(absPath, cache)
 		if hashErr != nil {
 			log.Printf("[scan] hash config %q: %v", relPath, hashErr)
 			return
 		}
 		if !fromCache {
-			result.scannedConfigHashes[relPath] = state.FileHashEntry{Hash: contentHash, MTime: mtime, Size: size}
+			result.scannedConfigHashes[relPath] = state.FileHashEntry{Hash: contentHash, MTime: mtime, CTime: ctime, Size: size}
 		}
 
 		snap := SnapFile{
@@ -759,7 +769,7 @@ func (s *SyncService) scanConfigs(vaultPath string, configHashMap map[string]sta
 			PathHash:    h.Path(relPath),
 			ContentHash: contentHash,
 			MTime:       mtime,
-			CTime:       mtime,
+			CTime:       ctime,
 			Size:        size,
 		}
 		if existing, ok := configHashMap[relPath]; ok {

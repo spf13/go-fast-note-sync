@@ -39,18 +39,22 @@ func handleSettingSyncEnd(data json.RawMessage, s *SyncService) {
 	if hasUpdates && syncData.LastTime > s.st.ConfigSyncTime {
 		s.st.ConfigSyncTime = syncData.LastTime
 	}
-	s.mu.Unlock()
-
-	s.mu.Lock()
+	previousConfigHashVersion := s.st.ConfigHashVersion
 	for path, entry := range scanned {
 		if existing, ok := s.st.ConfigHashMap[path]; !ok || existing.MTime <= entry.MTime {
 			s.st.ConfigHashMap[path] = entry
 		}
 	}
 	s.configSyncEnd = true
+	s.st.ConfigHashVersion = configHashVersion
 	s.mu.Unlock()
 
 	if err := s.saveState(); err != nil {
+		s.mu.Lock()
+		if s.st.ConfigHashVersion == configHashVersion {
+			s.st.ConfigHashVersion = previousConfigHashVersion
+		}
+		s.mu.Unlock()
 		log.Printf("[handler] SettingSyncEnd save: %v", err)
 	}
 	log.Printf("[handler] SettingSyncEnd: lastTime=%d need={upload:%d modify:%d mtime:%d delete:%d}",
@@ -84,7 +88,7 @@ func handleSettingSyncModify(data json.RawMessage, s *SyncService) {
 		return
 	}
 	s.addIgnoredFile(rp.Rel)
-	if err := os.WriteFile(rp.Abs, []byte(msg.Content), 0o644); err != nil {
+	if err := atomicWriteFile(rp.Abs, []byte(msg.Content)); err != nil {
 		log.Printf("[handler] SettingSyncModify write %q: %v", rp.Rel, err)
 		return
 	}
@@ -92,12 +96,12 @@ func handleSettingSyncModify(data json.RawMessage, s *SyncService) {
 		tm := unixMilli(msg.MTime)
 		_ = os.Chtimes(rp.Abs, tm, tm)
 	}
-	entry, err := fileEntry(rp.Abs, msg.ContentHash)
+	entry, err := configEntry(rp.Abs, msg.ContentHash, msg.CTime)
 	if err != nil {
 		return
 	}
 	if entry.Hash == "" {
-		entry.Hash = h.Text(msg.Content)
+		entry.Hash = h.Content([]byte(msg.Content))
 	}
 	s.mu.Lock()
 	s.st.ConfigHashMap[rp.Rel] = entry
@@ -163,7 +167,7 @@ func handleSettingSyncMtime(data json.RawMessage, s *SyncService) {
 	pending, ok := s.pendingConfigModifies[rp.Rel]
 	s.mu.Unlock()
 	if ok {
-		if entry, err := fileEntry(rp.Abs, pending); err == nil {
+		if entry, err := configEntry(rp.Abs, pending, msg.CTime); err == nil {
 			s.mu.Lock()
 			s.st.ConfigHashMap[rp.Rel] = entry
 			delete(s.pendingConfigModifies, rp.Rel)
@@ -192,6 +196,21 @@ func handleSettingSyncDelete(data json.RawMessage, s *SyncService) {
 	}
 	unlock := s.lockPath(rp.Rel)
 	defer unlock()
+	if content, err := os.ReadFile(rp.Abs); err == nil {
+		contentHash := h.Content(content)
+		s.mu.Lock()
+		entry, hasBaseline := s.st.ConfigHashMap[rp.Rel]
+		s.mu.Unlock()
+		if !hasBaseline || entry.Hash != contentHash {
+			log.Printf("[handler] SettingSyncDelete preserve diverged local config %q", rp.Rel)
+			s.setPendingConfigModify(rp.Rel, contentHash)
+			s.saveStateLog("SettingSyncDelete divergence")
+			return
+		}
+	} else if !os.IsNotExist(err) {
+		log.Printf("[handler] SettingSyncDelete read %q: %v", rp.Rel, err)
+		return
+	}
 	if err := os.Remove(rp.Abs); err != nil && !os.IsNotExist(err) {
 		log.Printf("[handler] SettingSyncDelete remove %q: %v", rp.Rel, err)
 		return
@@ -230,11 +249,12 @@ func handleSettingModifyAck(data json.RawMessage, s *SyncService) {
 	defer s.concurrency.ReleaseSlot(rp.Rel)
 	s.mu.Lock()
 	pending, ok := s.pendingConfigModifies[rp.Rel]
+	ctime := s.st.ConfigHashMap[rp.Rel].CTime
 	s.mu.Unlock()
 	if !ok {
 		return
 	}
-	if entry, err := fileEntry(rp.Abs, pending); err == nil {
+	if entry, err := configEntry(rp.Abs, pending, ctime); err == nil {
 		s.mu.Lock()
 		s.st.ConfigHashMap[rp.Rel] = entry
 		delete(s.pendingConfigModifies, rp.Rel)

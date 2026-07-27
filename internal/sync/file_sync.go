@@ -3,6 +3,7 @@ package sync
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -374,6 +375,20 @@ func handleFileSyncDelete(data json.RawMessage, s *SyncService) {
 	}
 	unlock := s.lockPath(rp.Rel)
 	defer unlock()
+	if contentHash, _, _, err := h.File(rp.Abs); err == nil {
+		s.mu.Lock()
+		entry, hasBaseline := s.st.FileHashMap[rp.Rel]
+		s.mu.Unlock()
+		if !hasBaseline || entry.Hash != contentHash {
+			log.Printf("[handler] FileSyncDelete preserve diverged local file %q", rp.Rel)
+			s.setPendingUpload(rp.Rel, contentHash)
+			s.saveStateLog("FileSyncDelete divergence")
+			return
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		log.Printf("[handler] FileSyncDelete hash %q: %v", rp.Rel, err)
+		return
+	}
 	if err := os.Remove(rp.Abs); err != nil && !os.IsNotExist(err) {
 		log.Printf("[handler] FileSyncDelete remove %q: %v", rp.Rel, err)
 		return

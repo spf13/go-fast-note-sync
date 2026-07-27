@@ -259,6 +259,48 @@ func TestHandleNoteSyncEnd_DoesNotCommitPendingModifies(t *testing.T) {
 	}
 }
 
+func TestHandleNoteSyncEnd_ZeroDiffCommitsMatchingPendingModify(t *testing.T) {
+	svc := newTestService(nil, nil, "")
+	entry := state.FileHashEntry{Hash: "confirmed-hash", MTime: 100, Size: 5}
+	svc.scannedNoteHashes["note.md"] = entry
+	svc.pendingNoteModifies["note.md"] = entry.Hash
+	svc.st.PendingNoteModifies["note.md"] = entry.Hash
+
+	data, _ := json.Marshal(SyncEndData{LastTime: 1})
+	handleNoteSyncEnd(data, svc)
+
+	svc.mu.Lock()
+	committed := svc.st.FileHashMap["note.md"]
+	_, pending := svc.pendingNoteModifies["note.md"]
+	_, persistedPending := svc.st.PendingNoteModifies["note.md"]
+	svc.mu.Unlock()
+	if pending || persistedPending {
+		t.Fatalf("matching pending modify should be cleared: pending=%v persisted=%v", pending, persistedPending)
+	}
+	if committed != entry {
+		t.Fatalf("committed entry = %+v, want %+v", committed, entry)
+	}
+}
+
+func TestHandleNoteSyncEnd_ZeroDiffPreservesMismatchedPendingModify(t *testing.T) {
+	svc := newTestService(nil, nil, "")
+	svc.scannedNoteHashes["note.md"] = state.FileHashEntry{Hash: "scanned-hash", MTime: 100, Size: 5}
+	svc.pendingNoteModifies["note.md"] = "pending-hash"
+	svc.st.PendingNoteModifies["note.md"] = "pending-hash"
+
+	data, _ := json.Marshal(SyncEndData{LastTime: 1})
+	handleNoteSyncEnd(data, svc)
+
+	svc.mu.Lock()
+	_, committed := svc.st.FileHashMap["note.md"]
+	pending := svc.pendingNoteModifies["note.md"]
+	persistedPending := svc.st.PendingNoteModifies["note.md"]
+	svc.mu.Unlock()
+	if committed || pending != "pending-hash" || persistedPending != "pending-hash" {
+		t.Fatalf("mismatched pending modify changed: committed=%v pending=%q persisted=%q", committed, pending, persistedPending)
+	}
+}
+
 func TestHandleNoteSyncEnd_BadJSON(t *testing.T) {
 	svc := newTestService(nil, nil, "")
 	// Should not panic
@@ -328,6 +370,9 @@ func TestHandleSettingSyncEnd_SetsFlag(t *testing.T) {
 	if svc.st.ConfigSyncTime != 888 {
 		t.Errorf("ConfigSyncTime = %d, want 888", svc.st.ConfigSyncTime)
 	}
+	if svc.st.ConfigHashVersion != configHashVersion {
+		t.Errorf("ConfigHashVersion = %d, want %d", svc.st.ConfigHashVersion, configHashVersion)
+	}
 }
 
 func TestHandleSettingSyncEnd_NoUpdateLastTimeWhenNoTasks(t *testing.T) {
@@ -357,6 +402,26 @@ func TestHandleSettingSyncEnd_CommitsScannedConfigHashes(t *testing.T) {
 	svc.mu.Unlock()
 	if !ok || entry.Hash != "cfg-hash" {
 		t.Errorf("config hash not committed: %+v", entry)
+	}
+}
+
+func TestHandleSettingSyncEnd_RollsBackConfigHashVersionOnSaveFailure(t *testing.T) {
+	svc := newTestService(nil, nil, "")
+	svc.st.ConfigHashVersion = configHashVersion - 1
+	parent := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(parent, []byte("block mkdir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc.statePath = filepath.Join(parent, "state.json")
+
+	data, _ := json.Marshal(SyncEndData{LastTime: 1})
+	handleSettingSyncEnd(data, svc)
+
+	svc.mu.Lock()
+	got := svc.st.ConfigHashVersion
+	svc.mu.Unlock()
+	if got != configHashVersion-1 {
+		t.Fatalf("ConfigHashVersion = %d after save failure, want rollback to %d", got, configHashVersion-1)
 	}
 }
 
@@ -888,6 +953,35 @@ func TestHandleSettingSyncModify_SkipsLocalStorage(t *testing.T) {
 	}
 }
 
+func TestHandleSettingSyncDelete_PreservesDivergedLocalConfig(t *testing.T) {
+	dir := t.TempDir()
+	rel := ".obsidian/app.json"
+	abs := filepath.Join(dir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	local := []byte(`{"local":true}`)
+	if err := os.WriteFile(abs, local, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svc := newTestService(&config.Config{VaultPath: dir, ConfigSyncEnabled: true}, nil, "")
+	svc.st.ConfigHashMap[rel] = state.FileHashEntry{Hash: h.Content([]byte(`{"local":false}`))}
+
+	msg, _ := json.Marshal(receivePathMessage{Path: rel, LastTime: 1})
+	handleSettingSyncDelete(msg, svc)
+
+	got, err := os.ReadFile(abs)
+	if err != nil {
+		t.Fatalf("read preserved config: %v", err)
+	}
+	if string(got) != string(local) {
+		t.Fatalf("preserved config = %q, want %q", got, local)
+	}
+	if got := svc.pendingConfigModifies[rel]; got != h.Content(local) {
+		t.Fatalf("pending config hash = %q, want local byte hash %q", got, h.Content(local))
+	}
+}
+
 func TestRemoteSettingSyncSkipsFastNoteSyncPluginData(t *testing.T) {
 	dir := t.TempDir()
 	sensitiveRel := ".obsidian/plugins/fast-note-sync/data.json"
@@ -945,6 +1039,43 @@ func TestRemoteSettingSyncSkipsFastNoteSyncPluginData(t *testing.T) {
 	}
 	if len(conn.written) != 0 {
 		t.Fatalf("sensitive remote handlers should not emit uploads, wrote %#v", conn.written)
+	}
+}
+
+func TestConfigSyncPathPolicyExcludesMachineLocalState(t *testing.T) {
+	svc := newTestService(&config.Config{ConfigSyncOtherDirs: []string{"extras"}}, nil, "")
+
+	allowed := []string{
+		".obsidian/app.json",
+		".obsidian/hotkeys.json",
+		".obsidian/plugins/example/data.json",
+		"extras/settings.json",
+	}
+	for _, path := range allowed {
+		if !svc.isConfigSyncPathAllowed(path) {
+			t.Errorf("config path %q should be allowed", path)
+		}
+	}
+
+	excluded := []string{
+		".obsidian/workspace.json",
+		".obsidian/workspace-mobile.json",
+		".obsidian/workspaces.json",
+		".obsidian/community-plugins.json",
+		".obsidian/._app.json",
+		".obsidian/app.sync-conflict-20260409-155638-36A6O4Z.json",
+		".obsidian/plugins/example/._data.json",
+		".obsidian/plugins/example/data.sync-conflict-20260409.json",
+		".obsidian/plugins/fast-note-sync/data.json",
+		".obsidian/plugins/fast-note-sync/configHashMap.json",
+		".obsidian/plugins/fast-note-sync/fileHashMap.json",
+		".obsidian/plugins/fast-note-sync/folderSnapshot.json",
+		".obsidian/plugins/fast-note-sync/syncHashMap.json",
+	}
+	for _, path := range excluded {
+		if svc.isConfigSyncPathAllowed(path) {
+			t.Errorf("config path %q should be excluded", path)
+		}
 	}
 }
 
@@ -1027,7 +1158,7 @@ func TestM14FileHandlers(t *testing.T) {
 	cfg := &config.Config{Vault: "V", VaultPath: dir}
 	svc := newTestService(cfg, nil, "")
 	svc.setPendingUpload("mtime.bin", h.Content([]byte("mtime")))
-	svc.st.FileHashMap["delete.bin"] = state.FileHashEntry{Hash: "old"}
+	svc.st.FileHashMap["delete.bin"] = state.FileHashEntry{Hash: h.FileContent([]byte("delete"))}
 	svc.st.FileHashMap["old.bin"] = state.FileHashEntry{Hash: "oldhash"}
 
 	mtimeMsg, _ := json.Marshal(receiveMtimeMessage{Path: "mtime.bin", MTime: 3000, LastTime: 30})
@@ -1054,6 +1185,31 @@ func TestM14FileHandlers(t *testing.T) {
 	}
 }
 
+func TestHandleFileSyncDelete_PreservesDivergedLocalFile(t *testing.T) {
+	dir := t.TempDir()
+	rel := "asset.bin"
+	local := []byte("local binary content")
+	if err := os.WriteFile(filepath.Join(dir, rel), local, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svc := newTestService(&config.Config{VaultPath: dir}, nil, "")
+	svc.st.FileHashMap[rel] = state.FileHashEntry{Hash: h.FileContent([]byte("server binary content"))}
+
+	msg, _ := json.Marshal(receivePathMessage{Path: rel, LastTime: 1})
+	handleFileSyncDelete(msg, svc)
+
+	got, err := os.ReadFile(filepath.Join(dir, rel))
+	if err != nil {
+		t.Fatalf("read preserved file: %v", err)
+	}
+	if string(got) != string(local) {
+		t.Fatalf("preserved file = %q, want %q", got, local)
+	}
+	if got := svc.pendingUploadHashes[rel]; got != h.FileContent(local) {
+		t.Fatalf("pending file hash = %q, want local file hash %q", got, h.FileContent(local))
+	}
+}
+
 func TestM14SettingHandlers(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{Vault: "V", VaultPath: dir, ConfigSyncEnabled: true}
@@ -1064,8 +1220,11 @@ func TestM14SettingHandlers(t *testing.T) {
 	svc.mu.Unlock()
 
 	content := `{"ok":true}`
-	modifyMsg, _ := json.Marshal(receiveContentMessage{Path: ".obsidian/app.json", Content: content, ContentHash: h.Content([]byte(content)), MTime: 100, LastTime: 40})
+	modifyMsg, _ := json.Marshal(receiveContentMessage{Path: ".obsidian/app.json", Content: content, ContentHash: h.Content([]byte(content)), CTime: 75, MTime: 100, LastTime: 40})
 	handleSettingSyncModify(modifyMsg, svc)
+	if got := svc.st.ConfigHashMap[".obsidian/app.json"].CTime; got != 75 {
+		t.Fatalf("received config ctime = %d, want server ctime 75", got)
+	}
 	needMsg, _ := json.Marshal(receivePathMessage{Path: ".obsidian/app.json", LastTime: 41})
 	handleSettingSyncNeedUpload(needMsg, svc)
 	mtimeMsg, _ := json.Marshal(receiveMtimeMessage{Path: ".obsidian/app.json", MTime: 200, LastTime: 42})
@@ -1077,9 +1236,13 @@ func TestM14SettingHandlers(t *testing.T) {
 	os.MkdirAll(filepath.Join(dir, ".obsidian"), 0o755)
 	os.WriteFile(filepath.Join(dir, ".obsidian", "hotkeys.json"), []byte("{}"), 0o644)
 	hash := h.Content([]byte("{}"))
+	svc.st.ConfigHashMap[".obsidian/hotkeys.json"] = state.FileHashEntry{Hash: hash, CTime: 55}
 	svc.setPendingConfigModify(".obsidian/hotkeys.json", hash)
 	ackMsg, _ := json.Marshal(receivePathMessage{Path: ".obsidian/hotkeys.json", LastTime: 44})
 	handleSettingModifyAck(ackMsg, svc)
+	if got := svc.st.ConfigHashMap[".obsidian/hotkeys.json"].CTime; got != 55 {
+		t.Fatalf("acked config ctime = %d, want preserved canonical ctime 55", got)
+	}
 	svc.st.ConfigHashMap[".obsidian/hotkeys.json"] = state.FileHashEntry{Hash: hash}
 	svc.pendingConfigDeleteAcks[".obsidian/hotkeys.json"] = struct{}{}
 	handleSettingDeleteAck(ackMsg, svc)

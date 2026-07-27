@@ -44,8 +44,15 @@ func handleNoteSyncEnd(data json.RawMessage, s *SyncService) {
 
 	s.mu.Lock()
 	// Commit scanned hashes (only if newer than existing entry).
+	zeroDiff := syncData.NeedUploadCount == 0 && syncData.NeedModifyCount == 0 &&
+		syncData.NeedSyncMtimeCount == 0 && syncData.NeedDeleteCount == 0
 	for path, entry := range scanned {
-		if _, pending := s.pendingNoteModifies[path]; pending {
+		if pendingHash, pending := s.pendingNoteModifies[path]; pending {
+			if zeroDiff && pendingHash == entry.Hash {
+				s.st.FileHashMap[path] = entry
+				delete(s.pendingNoteModifies, path)
+				delete(s.st.PendingNoteModifies, path)
+			}
 			continue
 		}
 		if existing, ok := s.st.FileHashMap[path]; !ok || existing.MTime <= entry.MTime {

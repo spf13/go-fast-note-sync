@@ -100,6 +100,11 @@ func (s *SyncService) HandleLocalDelete(ev local.PathEvent) local.Result {
 	if err != nil {
 		return localSkipped()
 	}
+	if !ev.IsDir {
+		if _, err := os.Stat(rp.Abs); err == nil {
+			return localSkipped()
+		}
+	}
 	s.mu.Lock()
 	_, echoed := s.lastSyncPathDeleted[rp.Rel]
 	s.mu.Unlock()
