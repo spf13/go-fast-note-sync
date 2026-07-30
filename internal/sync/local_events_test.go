@@ -1,7 +1,9 @@
 package sync
 
 import (
+	"bytes"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -188,12 +190,18 @@ func TestHandleLocalEventsSkipPolicyScopeAndEcho(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(svc)
 			}
+			var logged bytes.Buffer
+			log.SetOutput(&logged)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
 			got := svc.HandleLocalModify(tc.event)
 			if got.Attempted || got.Err != nil {
 				t.Fatalf("result = %+v, want clean skip", got)
 			}
 			if len(conn.written) != 0 {
 				t.Fatalf("unexpected writes: %#v", conn.written)
+			}
+			if !strings.Contains(logged.String(), "[local] modify skipped") {
+				t.Fatalf("skip was not logged, so a dropped edit would be invisible; log = %q", logged.String())
 			}
 		})
 	}

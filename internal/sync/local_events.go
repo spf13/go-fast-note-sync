@@ -27,6 +27,13 @@ func localAttempt(err error) local.Result {
 	return local.Result{Attempted: true, Err: err}
 }
 
+// logLocalSkip records why a filesystem event never reached the server. Without
+// it a dropped local edit is indistinguishable from one that never fired.
+func logLocalSkip(op, path, reason string) local.Result {
+	log.Printf("[local] %s skipped path=%q reason=%s", op, path, reason)
+	return local.Result{}
+}
+
 func (s *SyncService) localReady() bool {
 	if s == nil || s.cfg == nil {
 		return false
@@ -37,6 +44,30 @@ func (s *SyncService) localReady() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.isOpen && s.isAuth
+}
+
+// notReadyReason names the specific gate that localReady closed on.
+func (s *SyncService) notReadyReason() string {
+	if s == nil || s.cfg == nil {
+		return "service not configured"
+	}
+	switch {
+	case !s.cfg.SyncEnabled:
+		return "sync_enabled is false"
+	case s.cfg.ManualSyncEnabled:
+		return "manual_sync_enabled is true"
+	case s.cfg.ReadOnlySyncEnabled:
+		return "readonly_sync_enabled is true"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.isOpen {
+		return "socket closed"
+	}
+	if !s.isAuth {
+		return "not authenticated"
+	}
+	return "unknown"
 }
 
 // ShouldWatchDir lets the watcher skip excluded directory trees while keeping
@@ -58,38 +89,39 @@ func (s *SyncService) ShouldWatchDir(raw string) bool {
 
 func (s *SyncService) HandleLocalModify(ev local.PathEvent) local.Result {
 	if !s.localReady() {
-		return localSkipped()
+		return logLocalSkip("modify", ev.Path, s.notReadyReason())
 	}
 	rp, err := s.resolveVaultPath(ev.Path)
 	if err != nil {
-		return localSkipped()
+		return logLocalSkip("modify", ev.Path, "path does not resolve inside the vault")
 	}
 	s.mu.Lock()
 	_, echoed := s.lastSyncMtime[rp.Rel]
 	s.mu.Unlock()
 	if echoed {
-		return localSkipped()
+		return logLocalSkip("modify", rp.Rel, "echo of a write this client just applied")
 	}
 
 	if ev.IsDir {
 		if s.localCategory(rp.Rel, true) != localCategoryFolder {
-			return localSkipped()
+			return logLocalSkip("modify", rp.Rel, "directory is not synced")
 		}
 		return localAttempt(s.SendFolderModify(rp.Rel))
 	}
 
 	if _, err := os.Stat(rp.Abs); err != nil {
-		return localSkipped()
+		return logLocalSkip("modify", rp.Rel, "file disappeared before it could be read")
 	}
 	switch s.localCategory(rp.Rel, false) {
 	case localCategoryNote:
+		log.Printf("[local] modify sending NoteModify path=%q", rp.Rel)
 		return localAttempt(s.sendFileContentModify("NoteModify", rp, s.setPendingNoteModify, nil))
 	case localCategoryFile:
 		return localAttempt(s.SendFileUploadCheck(rp.Rel))
 	case localCategorySetting:
 		return localAttempt(s.sendFileContentModify("SettingModify", rp, s.setPendingConfigModify, nil))
 	default:
-		return localSkipped()
+		return logLocalSkip("modify", rp.Rel, "path is excluded from sync")
 	}
 }
 
